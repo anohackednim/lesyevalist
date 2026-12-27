@@ -1,0 +1,7 @@
+audio-cache/
+stream-cache.txt
+turkey-top100-cache.txt
+error.log
+selftest.txt
+*.lnk
+*.tmp
