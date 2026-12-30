@@ -217,6 +217,58 @@ namespace TopHitsIsland
         }
     }
 
+    // Windows closes the job handle when this process ends for any reason, crash included,
+    // and then ends every process in the job. Keeps ffplay from playing on without a UI.
+    static class ChildJob
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct BasicLimits
+        {
+            public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass, SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ExtendedLimits
+        {
+            public BasicLimits Basic;
+            public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+            public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+
+        [DllImport("kernel32.dll")]
+        static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimits info, int size);
+
+        [DllImport("kernel32.dll")]
+        static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        const int ExtendedLimitInformation = 9;
+        const uint KillOnJobClose = 0x2000;
+        static readonly IntPtr Job = Create();
+
+        static IntPtr Create()
+        {
+            IntPtr job = CreateJobObject(IntPtr.Zero, null);
+            var info = new ExtendedLimits();
+            info.Basic.LimitFlags = KillOnJobClose;
+            SetInformationJobObject(job, ExtendedLimitInformation, ref info, Marshal.SizeOf(typeof(ExtendedLimits)));
+            return job;
+        }
+
+        public static void Add(Process p)
+        {
+            // Fails harmlessly if the process has already ended
+            try { AssignProcessToJobObject(Job, p.Handle); } catch { }
+        }
+    }
+
     sealed class TouchpadDeviceInfo : IDisposable
     {
         public IntPtr PreparsedData;
@@ -311,7 +363,12 @@ namespace TopHitsIsland
         private IntPtr _mouseHook = IntPtr.Zero;
         private Native.LowLevelMouseProc _mouseProc;
 
-        public bool Enabled { get; set; }
+        private bool _enabled;
+        public bool Enabled
+        {
+            get { return _enabled; }
+            set { _enabled = value; if (!value) ResetGesture(); }
+        }
 
         private bool _wasDown;
         private double _startX, _startY;
@@ -336,9 +393,28 @@ namespace TopHitsIsland
             rid[0].dwFlags = Native.RIDEV_INPUTSINK;
             rid[0].hwndTarget = hwnd;
             Native.RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
-
             _mouseProc = MouseHookCallback;
-            _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, Native.GetModuleHandle(null), 0);
+        }
+
+        // A low-level hook delays every mouse event in Windows, so it exists only while
+        // an edge gesture holds the cursor still.
+        private void LockGesture()
+        {
+            _gestureLocked = true;
+            if (_mouseHook == IntPtr.Zero && _mouseProc != null)
+            {
+                _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, Native.GetModuleHandle(null), 0);
+            }
+        }
+
+        private void UnlockGesture()
+        {
+            _gestureLocked = false;
+            if (_mouseHook != IntPtr.Zero)
+            {
+                Native.UnhookWindowsHookEx(_mouseHook);
+                _mouseHook = IntPtr.Zero;
+            }
         }
 
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -349,7 +425,7 @@ namespace TopHitsIsland
                 {
                     return (IntPtr)1;
                 }
-                _gestureLocked = false;
+                UnlockGesture();
             }
             return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
@@ -449,7 +525,7 @@ namespace TopHitsIsland
                 _startX = nx;
                 _startY = ny;
                 _lastStepY = ny;
-                _gestureLocked = false;
+                UnlockGesture();
                 _trackFired = false;
 
                 // Strictly flush to the very outer border: Right >= 94% (6% strip), Top <= 8% (8% strip)
@@ -470,7 +546,7 @@ namespace TopHitsIsland
                 if (nx < 0.90)
                 {
                     _zone = EdgeZone.None;
-                    _gestureLocked = false;
+                    UnlockGesture();
                     return;
                 }
 
@@ -479,7 +555,7 @@ namespace TopHitsIsland
                     if (Math.Abs(dx) > 0.04) { _zone = EdgeZone.None; return; }
                     if (Math.Abs(dy) >= 0.035 && Math.Abs(dy) > Math.Abs(dx) * 2.0)
                     {
-                        _gestureLocked = true;
+                        LockGesture();
                         _lastStepY = ny;
                     }
                     return;
@@ -501,7 +577,7 @@ namespace TopHitsIsland
                 if (ny > 0.12)
                 {
                     _zone = EdgeZone.None;
-                    _gestureLocked = false;
+                    UnlockGesture();
                     return;
                 }
 
@@ -510,7 +586,7 @@ namespace TopHitsIsland
                     if (Math.Abs(dy) > 0.04) { _zone = EdgeZone.None; return; }
                     if (Math.Abs(dx) >= 0.04 && Math.Abs(dx) > Math.Abs(dy) * 2.0)
                     {
-                        _gestureLocked = true;
+                        LockGesture();
                     }
                     return;
                 }
@@ -528,17 +604,13 @@ namespace TopHitsIsland
         {
             _wasDown = false;
             _zone = EdgeZone.None;
-            _gestureLocked = false;
+            UnlockGesture();
             _trackFired = false;
         }
 
         public void Dispose()
         {
-            if (_mouseHook != IntPtr.Zero)
-            {
-                Native.UnhookWindowsHookEx(_mouseHook);
-                _mouseHook = IntPtr.Zero;
-            }
+            UnlockGesture();
             foreach (var kv in _devices) kv.Value.Dispose();
             _devices.Clear();
         }
@@ -551,9 +623,9 @@ namespace TopHitsIsland
         public string Artist;
         public int Rank;
         public double DurationSec;
-        public string LocalPath;
         public string StreamUrl;
         public DateTime ResolvedAt;
+        public DateTime RetryAfterUtc;
     }
 
     sealed class IslandWindow : Window
@@ -571,7 +643,7 @@ namespace TopHitsIsland
         private readonly Grid _collapsedGrid;
         private readonly Grid _expandedGrid;
         private readonly Border _artBorder;
-        private readonly Image _artImage;
+        private readonly ImageBrush _artImage;
         private readonly TextBlock _titleText;
         private readonly TextBlock _subText;
         private readonly TextBlock _playBtnText;
@@ -581,14 +653,26 @@ namespace TopHitsIsland
 
         private readonly List<TrackItem> _tracks = new List<TrackItem>();
         private readonly object _trackLock = new object();
-        private readonly object _ytDlpLock = new object();
         private readonly object _playerLock = new object();
         private readonly DispatcherTimer _collapseTimer;
         private readonly DispatcherTimer _uiTimer;
         private readonly Random _rng = new Random();
 
         private Process _ffplayProc;
-        private Process _activeYtDlpProc;
+        private readonly List<Process> _activeYtDlp = new List<Process>();
+        // The song that is loaded now. _currentIndex only says where it sits in _tracks and
+        // changes when the list is shuffled or refreshed, so pause/resume must use this one.
+        private volatile TrackItem _currentTrack;
+        // Ids already played in this round, oldest first (guarded by _trackLock)
+        private readonly List<string> _played = new List<string>();
+        private DispatcherTimer _retryTimer;
+        private DispatcherTimer _chartTimer;
+        private int _failStreak = 0;
+        private int _fetchingChart = 0;
+        private volatile bool _offline = false;
+        private volatile string _missingTool = null;
+
+        private const int ReadyAhead = 5;
         private DateTime _playStartedUtc = DateTime.MinValue;
         private double _playOffsetSec = 0;
         private double _currentDurationSec = 180;
@@ -624,8 +708,9 @@ namespace TopHitsIsland
             ResizeMode = ResizeMode.NoResize;
             ShowActivated = false;
 
-            Width = ExpandedW + 32;
-            Height = ExpandedH + 26;
+            // Room around the pill for the shadow
+            Width = ExpandedW + 48;
+            Height = ExpandedH + 36;
             PositionTopCenter();
 
             // Root container keeps the pill anchored to top-center
@@ -659,7 +744,6 @@ namespace TopHitsIsland
                 BorderThickness = new Thickness(0.8),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
-                ClipToBounds = true,
                 Cursor = Cursors.Hand,
                 Effect = new DropShadowEffect
                 {
@@ -670,7 +754,8 @@ namespace TopHitsIsland
                 }
             };
 
-            var pillContent = new Grid();
+            // Clip here, not on the pill: clipping the pill would also cut its shadow into a box
+            var pillContent = new Grid { ClipToBounds = true };
 
             // Collapsed minimal translucent bar with tiny breathing dot
             _collapsedGrid = new Grid { Opacity = 1 };
@@ -699,17 +784,17 @@ namespace TopHitsIsland
             _expandedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             // Album Art
-            _artImage = new Image { Stretch = Stretch.UniformToFill };
+            // Two layers: a Border rounds its own background, but never clips a child image to its corners
+            _artImage = new ImageBrush { Stretch = Stretch.UniformToFill };
             _artBorder = new Border
             {
                 Width = 44,
                 Height = 44,
                 CornerRadius = new CornerRadius(12),
                 Background = new SolidColorBrush(Color.FromRgb(28, 32, 44)),
-                ClipToBounds = true,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Child = _artImage,
+                Child = new Border { CornerRadius = new CornerRadius(12), Background = _artImage },
             };
             Grid.SetColumn(_artBorder, 0);
             _expandedGrid.Children.Add(_artBorder);
@@ -978,7 +1063,9 @@ namespace TopHitsIsland
                 }
                 _liveDot.Opacity = 0.55 + 0.45 * Math.Abs(Math.Sin(Environment.TickCount / 420.0));
 
-                double elapsed = _playOffsetSec + (DateTime.UtcNow - _playStartedUtc).TotalSeconds;
+                double sinceStart = (DateTime.UtcNow - _playStartedUtc).TotalSeconds;
+                if (sinceStart > 5) _failStreak = 0;
+                double elapsed = _playOffsetSec + sinceStart;
                 if (_currentDurationSec > 1)
                 {
                     double frac = Math.Max(0, Math.Min(1, elapsed / _currentDurationSec));
@@ -1026,170 +1113,247 @@ namespace TopHitsIsland
             }
         }
 
-        private string AudioCacheDir { get { return System.IO.Path.Combine(Program.BaseDir, "audio-cache"); } }
-        private volatile bool _cacheFillerRunning = false;
-
-        private string FindLocalAudio(string id)
-        {
-            if (string.IsNullOrEmpty(id)) return "";
-            try
-            {
-                string dir = AudioCacheDir;
-                if (!Directory.Exists(dir)) return "";
-                foreach (var ext in new[] { ".m4a", ".webm", ".opus", ".mp3" })
-                {
-                    string p = System.IO.Path.Combine(dir, id + ext);
-                    if (File.Exists(p))
-                    {
-                        var fi = new FileInfo(p);
-                        if (fi.Length > 50000) return p;
-                    }
-                }
-            }
-            catch { }
-            return "";
-        }
+        private volatile bool _prefetchRunning = false;
+        private volatile bool _resolvingCurrent = false;
 
         private bool IsTrackReady(TrackItem t)
         {
-            if (t == null) return false;
-            if (!string.IsNullOrEmpty(t.LocalPath) && File.Exists(t.LocalPath)) return true;
-            string lp = FindLocalAudio(t.Id);
-            if (!string.IsNullOrEmpty(lp)) { t.LocalPath = lp; return true; }
-            return !string.IsNullOrEmpty(t.StreamUrl) && (DateTime.UtcNow - t.ResolvedAt).TotalMinutes < 180;
+            return !string.IsNullOrEmpty(GetReadySource(t));
         }
 
         private string GetReadySource(TrackItem t)
         {
-            if (t == null) return "";
-            if (!string.IsNullOrEmpty(t.LocalPath) && File.Exists(t.LocalPath)) return t.LocalPath;
-            string lp = FindLocalAudio(t.Id);
-            if (!string.IsNullOrEmpty(lp)) { t.LocalPath = lp; return lp; }
-            if (!string.IsNullOrEmpty(t.StreamUrl) && (DateTime.UtcNow - t.ResolvedAt).TotalMinutes < 180) return t.StreamUrl;
-            return "";
+            if (t == null || string.IsNullOrEmpty(t.StreamUrl)) return "";
+            return (DateTime.UtcNow - t.ResolvedAt).TotalMinutes < 180 ? t.StreamUrl : "";
         }
 
-        private void StartBackgroundCacheFiller()
+        // Looks up the stream addresses of the coming songs in advance. Only addresses are kept;
+        // the songs themselves are streamed and never saved to disk.
+        private void StartPrefetcher()
         {
-            if (_cacheFillerRunning) return;
-            _cacheFillerRunning = true;
+            if (_prefetchRunning) return;
+            _prefetchRunning = true;
             var t = new Thread(() =>
             {
                 try
                 {
-                    Directory.CreateDirectory(AudioCacheDir);
+                    int failures = 0;
                     while (!_closing)
                     {
-                        var existing = Directory.GetFiles(AudioCacheDir);
-                        // Keep max 25 cached songs (~75 MB) via LRU cleanup
-                        if (existing.Length >= 25)
-                        {
-                            Thread.Sleep(60000);
-                            continue;
-                        }
-
-                        var toDownload = new List<TrackItem>();
-                        lock (_trackLock)
-                        {
-                            foreach (var tr in _tracks)
-                            {
-                                if (string.IsNullOrEmpty(FindLocalAudio(tr.Id)))
-                                {
-                                    toDownload.Add(tr);
-                                    if (toDownload.Count >= 3) break;
-                                }
-                            }
-                        }
-
-                        if (toDownload.Count == 0)
-                        {
-                            Thread.Sleep(30000);
-                            continue;
-                        }
-
-                        string outTmpl = System.IO.Path.Combine(AudioCacheDir, "%(id)s.%(ext)s");
-                        var sb = new StringBuilder("-f \"bestaudio[ext=m4a]/bestaudio\" --no-warnings --no-playlist --ignore-errors -o \"" + outTmpl + "\"");
-                        foreach (var tr in toDownload)
-                        {
-                            sb.Append(" \"https://www.youtube.com/watch?v=").Append(tr.Id).Append('"');
-                        }
-                        RunYtDlp(sb.ToString(), 180000);
-
-                        foreach (var tr in toDownload)
-                        {
-                            string lp = FindLocalAudio(tr.Id);
-                            if (!string.IsNullOrEmpty(lp)) tr.LocalPath = lp;
-                        }
-
-                        // Prune if over 28 files
+                        int waitMs = 5000;
                         try
                         {
-                            var files = new DirectoryInfo(AudioCacheDir).GetFiles();
-                            if (files.Length > 28)
+                            // The song the user is waiting for goes first
+                            var batch = _resolvingCurrent ? new List<TrackItem>() : PickSongsToResolve();
+                            if (batch.Count > 0)
                             {
-                                Array.Sort(files, (a, b) => a.LastAccessTimeUtc.CompareTo(b.LastAccessTimeUtc));
-                                for (int i = 0; i < files.Length - 25; i++)
+                                if (PrefetchUrls(batch))
                                 {
-                                    try { files[i].Delete(); } catch { }
+                                    failures = 0;
+                                    waitMs = 1000;
+                                }
+                                else
+                                {
+                                    failures++;
+                                    waitMs = Math.Min(300000, 15000 * failures);
                                 }
                             }
+                            else if (_resolvingCurrent) waitMs = 500;
                         }
-                        catch { }
-
-                        Native.TrimMemory();
-                        Thread.Sleep(4000);
+                        catch { waitMs = 30000; }
+                        Thread.Sleep(waitMs);
                     }
                 }
-                catch { }
-                finally { _cacheFillerRunning = false; }
-            }) { IsBackground = true, Name = "Lesyevalist-CacheFiller" };
+                finally { _prefetchRunning = false; }
+            }) { IsBackground = true, Name = "Lesyevalist-Prefetch" };
             t.Start();
+        }
+
+        // Keeps ReadyAhead not-yet-played songs ready; returns the next few that are not
+        private List<TrackItem> PickSongsToResolve()
+        {
+            var missing = new List<TrackItem>();
+            lock (_trackLock)
+            {
+                int count = _tracks.Count;
+                int ready = 0;
+                for (int step = 1; step <= count; step++)
+                {
+                    var tr = _tracks[(_currentIndex + step) % count];
+                    if (_played.Contains(tr.Id) || tr.RetryAfterUtc > DateTime.UtcNow) continue;
+                    // Renew addresses well before they stop being accepted
+                    if (IsTrackReady(tr) && (DateTime.UtcNow - tr.ResolvedAt).TotalMinutes < 150) ready++;
+                    else if (missing.Count < 3) missing.Add(tr);
+                }
+                int need = Math.Max(0, ReadyAhead - ready);
+                if (missing.Count > need) missing.RemoveRange(need, missing.Count - need);
+            }
+            return missing;
+        }
+
+        private bool PrefetchUrls(List<TrackItem> songs)
+        {
+            var sb = new StringBuilder("-f \"bestaudio[ext=m4a]/bestaudio\" --no-warnings --no-playlist --ignore-errors --print \"%(id)s\t%(duration)s\t%(url)s\"");
+            var pending = new Dictionary<string, TrackItem>();
+            foreach (var tr in songs)
+            {
+                pending[tr.Id] = tr;
+                sb.Append(" \"https://www.youtube.com/watch?v=").Append(tr.Id).Append('"');
+            }
+            int found = 0;
+            // Each song becomes usable as soon as its line arrives, not when the whole batch ends
+            RunYtDlp(sb.ToString(), 150000, null, line =>
+            {
+                var p = line.Split('\t');
+                if (p.Length < 3 || !p[2].StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
+                string id = p[0].Trim();
+                lock (_trackLock)
+                {
+                    if (!pending.Remove(id)) return;
+                    found++;
+                    // Look it up again: the chart may have been refreshed meanwhile
+                    var tr = _tracks.Find(x => x.Id == id);
+                    if (tr == null) return;
+                    double d = ParseDuration(p, 1);
+                    if (d > 0) tr.DurationSec = d;
+                    tr.ResolvedAt = DateTime.UtcNow;
+                    tr.StreamUrl = p[2].Trim();
+                }
+                _offline = false;
+                SaveStreamCache();
+            });
+
+            List<TrackItem> failed;
+            int ok;
+            lock (_trackLock)
+            {
+                failed = new List<TrackItem>(pending.Values);
+                ok = found;
+            }
+            // Online but still failed: the song itself is the problem, let others go first
+            if (failed.Count > 0 && _missingTool == null && !_closing && IsOnline())
+            {
+                foreach (var tr in failed) tr.RetryAfterUtc = DateTime.UtcNow.AddMinutes(10);
+            }
+            return ok > 0;
+        }
+
+        private static bool IsOnline()
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create("https://www.youtube.com/generate_204");
+                req.Timeout = 5000;
+                req.ReadWriteTimeout = 5000;
+                req.AllowAutoRedirect = false;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return resp.StatusCode == HttpStatusCode.NoContent;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static string PlayedPath { get { return System.IO.Path.Combine(Program.BaseDir, "played-cache.txt"); } }
+
+        // Remembered across restarts; otherwise every launch could repeat what was just heard
+        private void LoadPlayed()
+        {
+            try
+            {
+                if (!File.Exists(PlayedPath)) return;
+                lock (_trackLock)
+                {
+                    _played.Clear();
+                    foreach (var line in File.ReadAllLines(PlayedPath, Encoding.UTF8))
+                    {
+                        string id = line.Trim();
+                        if (id.Length > 0 && !_played.Contains(id)) _played.Add(id);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void MarkPlayed(TrackItem track)
+        {
+            try
+            {
+                lock (_trackLock)
+                {
+                    if (_played.Contains(track.Id)) return;
+                    _played.Add(track.Id);
+                    File.WriteAllLines(PlayedPath, _played.ToArray(), Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
+        // Call with _trackLock held, after _tracks was reordered or replaced
+        private void RelocateCurrent()
+        {
+            var cur = _currentTrack;
+            _currentIndex = cur == null ? -1 : _tracks.FindIndex(t => t.Id == cur.Id);
+        }
+
+        private void ReshuffleTracks()
+        {
+            lock (_trackLock)
+            {
+                ShuffleList(_tracks);
+                RelocateCurrent();
+            }
         }
 
         private void LoadPlaylistAndStart()
         {
             string cachePath = System.IO.Path.Combine(Program.BaseDir, "turkey-top100-cache.txt");
+            LoadPlayed();
             var cached = ReadCache(cachePath);
             LoadStreamCache(cached);
             if (cached.Count > 0)
             {
                 if (_shuffle) ShuffleList(cached);
-                // Put already-cached (permanent local audio OR fresh URL) tracks first, randomly shuffled
-                var ready = new List<TrackItem>();
-                var pending = new List<TrackItem>();
-                foreach (var t in cached)
-                {
-                    if (IsTrackReady(t))
-                        ready.Add(t);
-                    else
-                        pending.Add(t);
-                }
-                var ordered = new List<TrackItem>(cached.Count);
-                ordered.AddRange(ready);
-                ordered.AddRange(pending);
-
                 lock (_trackLock)
                 {
                     _tracks.Clear();
-                    _tracks.AddRange(ordered);
+                    _tracks.AddRange(cached);
                 }
-                PlayIndex(0, true);
-                StartBackgroundCacheFiller();
-                // Refresh live chart silently in background if cache has <50 songs or is older than 6 hours
-                try
-                {
-                    if (cached.Count < 50 || (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachePath)).TotalHours > 6)
-                    {
-                        ThreadPool.QueueUserWorkItem(_ => FetchLiveChart(cachePath, false));
-                    }
-                }
-                catch { }
+                NextTrack(true);
+                StartPrefetcher();
+                RefreshChartIfStale(cachePath);
             }
             else
             {
                 ExpandIsland(false);
                 ThreadPool.QueueUserWorkItem(_ => FetchLiveChart(cachePath, true));
             }
+
+            _chartTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(30) };
+            _chartTimer.Tick += (s, e) => RefreshChartIfStale(cachePath);
+            _chartTimer.Start();
+        }
+
+        // Silent refresh, music goes on: when the list is older than 6 hours, has <50 songs,
+        // or was written by a version that did not store durations
+        private void RefreshChartIfStale(string cachePath)
+        {
+            try
+            {
+                int count, noDuration;
+                lock (_trackLock)
+                {
+                    count = _tracks.Count;
+                    noDuration = _tracks.FindAll(t => t.DurationSec <= 1).Count;
+                }
+                // The first load has its own retry
+                if (count == 0) return;
+                if (count < 50 || noDuration > count / 2 || (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachePath)).TotalHours > 6)
+                {
+                    ThreadPool.QueueUserWorkItem(_ => FetchLiveChart(cachePath, false));
+                }
+            }
+            catch { }
         }
 
         private void LoadStreamCache(List<TrackItem> list)
@@ -1213,7 +1377,7 @@ namespace TopHitsIsland
                         if ((DateTime.UtcNow - dt).TotalMinutes < 180 && p[3].StartsWith("https://"))
                         {
                             t.ResolvedAt = dt;
-                            t.DurationSec = dur > 1 ? dur : 180;
+                            if (t.DurationSec <= 1 && dur > 1) t.DurationSec = dur;
                             t.StreamUrl = p[3];
                         }
                     }
@@ -1259,6 +1423,7 @@ namespace TopHitsIsland
                         list.Add(new TrackItem
                         {
                             Id = parts[0].Trim(),
+                            DurationSec = ParseDuration(parts, 3),
                             Title = parts[1].Trim(),
                             Artist = parts.Length >= 3 ? parts[2].Trim() : "YouTube Türkiye",
                             Rank = rank++,
@@ -1270,11 +1435,20 @@ namespace TopHitsIsland
             return list;
         }
 
+        private static double ParseDuration(string[] parts, int index)
+        {
+            double d;
+            if (parts.Length > index && double.TryParse(parts[index].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out d) && d > 5) return d;
+            return 0;
+        }
+
         private void FetchLiveChart(string cachePath, bool autoPlayFirst)
         {
+            if (Interlocked.Exchange(ref _fetchingChart, 1) == 1) return;
+            bool ok = false;
             try
             {
-                string output = RunYtDlp("--flat-playlist --playlist-end 100 --no-warnings --encoding utf-8 --print \"%(id)s\t%(title)s\t%(channel)s\" \"" + PlaylistUrl + "\"", 120000);
+                string output = RunYtDlp("--flat-playlist --playlist-end 100 --no-warnings --encoding utf-8 --print \"%(id)s\t%(title)s\t%(channel)s\t%(duration)s\" \"" + PlaylistUrl + "\"", 120000);
                 var fresh = new List<TrackItem>();
                 int rank = 1;
                 foreach (var raw in (output ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
@@ -1301,14 +1475,18 @@ namespace TopHitsIsland
                         Title = songTitle,
                         Artist = artist,
                         Rank = rank++,
+                        DurationSec = ParseDuration(parts, 3),
                     });
                 }
 
                 if (fresh.Count > 0)
                 {
                     var lines = new List<string>();
-                    foreach (var t in fresh) lines.Add(t.Id + "\t" + t.Title + "\t" + t.Artist);
-                    File.WriteAllLines(cachePath, lines.ToArray(), Encoding.UTF8);
+                    foreach (var t in fresh)
+                    {
+                        lines.Add(t.Id + "\t" + t.Title + "\t" + t.Artist + "\t" + t.DurationSec.ToString("F0", System.Globalization.CultureInfo.InvariantCulture));
+                    }
+                    try { File.WriteAllLines(cachePath, lines.ToArray(), Encoding.UTF8); } catch { }
 
                     LoadStreamCache(fresh);
                     if (_shuffle) ShuffleList(fresh);
@@ -1316,28 +1494,64 @@ namespace TopHitsIsland
                     {
                         _tracks.Clear();
                         _tracks.AddRange(fresh);
+                        RelocateCurrent();
                     }
+                    ok = true;
 
-                    if (autoPlayFirst && !_closing)
+                    if (!_closing)
                     {
-                        Dispatcher.BeginInvoke(new Action(() => PlayIndex(0, true)));
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            var cur = _currentTrack;
+                            var same = cur == null ? null : fresh.Find(t => t.Id == cur.Id);
+                            if (same != null && same.DurationSec > 1) _currentDurationSec = same.DurationSec;
+                            if (autoPlayFirst) NextTrack(true);
+                            StartPrefetcher();
+                        }));
                     }
                 }
-                else if (autoPlayFirst)
-                {
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        _subText.Text = "Liste alınamadı · Tekrar denemek için tepsiden yenile";
-                    }));
-                }
             }
-            catch
+            catch { }
+            finally { Interlocked.Exchange(ref _fetchingChart, 0); }
+
+            if (ok || !autoPlayFirst || _closing) return;
+            bool online = _missingTool != null || IsOnline();
+            Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (autoPlayFirst)
+                if (_closing) return;
+                if (_currentTrack != null)
                 {
-                    Dispatcher.BeginInvoke(new Action(() => _subText.Text = "Bağlantı hatası"));
+                    // Music keeps playing with the old list
+                    _subText.Text = "Liste yenilenemedi";
+                    return;
                 }
-            }
+                _offline = !online;
+                _failStreak++;
+                ScheduleRetry("Liste alınamadı", () => ThreadPool.QueueUserWorkItem(_ => FetchLiveChart(cachePath, true)));
+            }));
+        }
+
+        // Shows why nothing is playing and tries again after 2, 4, 8 … 60 seconds
+        private void ScheduleRetry(string fallbackReason, Action retry)
+        {
+            string reason = fallbackReason;
+            if (_missingTool != null) reason = _missingTool + " bulunamadı, kurulu mu?";
+            else if (_offline) reason = "İnternet yok";
+            else if (_failStreak >= 5) reason = fallbackReason + ", yt-dlp eski olabilir";
+
+            int seconds = (int)Math.Min(60, Math.Pow(2, Math.Min(6, Math.Max(1, _failStreak))));
+            _subText.Text = reason + " · " + seconds + " sn sonra denenecek";
+            UpdateTrayLabel(reason);
+
+            if (_retryTimer != null) _retryTimer.Stop();
+            _retryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(seconds) };
+            var timer = _retryTimer;
+            timer.Tick += (s, e) =>
+            {
+                timer.Stop();
+                if (!_closing) retry();
+            };
+            timer.Start();
         }
 
         private static string CleanTitle(string s)
@@ -1347,49 +1561,93 @@ namespace TopHitsIsland
             return s.Trim();
         }
 
-        private string RunYtDlp(string arguments, int timeoutMs)
+        // Returns "" when yt-dlp is missing, timed out or was cancelled
+        private string RunYtDlp(string arguments, int timeoutMs, Func<bool> cancelled = null, Action<string> onLine = null)
         {
-            lock (_ytDlpLock)
+            if (_closing || (cancelled != null && cancelled())) return "";
+            var psi = new ProcessStartInfo
             {
-                if (_closing) return "";
-                var psi = new ProcessStartInfo
+                FileName = _ytDlpPath,
+                Arguments = arguments,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+            };
+            var output = new StringBuilder();
+            var outputDone = new ManualResetEvent(false);
+            using (var p = new Process { StartInfo = psi })
+            {
+                p.OutputDataReceived += (s, e) =>
                 {
-                    FileName = _ytDlpPath,
-                    Arguments = arguments,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true,
-                    StandardOutputEncoding = Encoding.UTF8,
+                    if (e.Data == null) { outputDone.Set(); return; }
+                    lock (output) output.Append(e.Data).Append('\n');
+                    if (onLine != null) { try { onLine(e.Data); } catch { } }
                 };
-                using (var p = Process.Start(psi))
+                p.ErrorDataReceived += (s, e) => { };
+                try { p.Start(); }
+                catch (System.ComponentModel.Win32Exception)
                 {
-                    if (p == null) return "";
-                    _activeYtDlpProc = p;
-                    try
+                    _missingTool = "yt-dlp";
+                    return "";
+                }
+                ChildJob.Add(p);
+                if (_missingTool == "yt-dlp") _missingTool = null;
+
+                lock (_activeYtDlp) _activeYtDlp.Add(p);
+                try
+                {
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    var watch = Stopwatch.StartNew();
+                    while (!p.WaitForExit(100))
                     {
-                        string stdout = p.StandardOutput.ReadToEnd();
-                        p.WaitForExit(timeoutMs);
-                        return stdout;
+                        if (_closing || watch.ElapsedMilliseconds > timeoutMs || (cancelled != null && cancelled()))
+                        {
+                            KillTree(p);
+                            return "";
+                        }
                     }
-                    finally
-                    {
-                        _activeYtDlpProc = null;
-                    }
+                    outputDone.WaitOne(3000);
+                    lock (output) return output.ToString();
+                }
+                finally
+                {
+                    lock (_activeYtDlp) _activeYtDlp.Remove(p);
                 }
             }
         }
 
-        private string ResolveAudioUrl(TrackItem track)
+        // yt-dlp.exe runs its real work in a child process, so killing only the parent is not enough
+        private static void KillTree(Process p)
+        {
+            try
+            {
+                if (p.HasExited) return;
+                var psi = new ProcessStartInfo("taskkill.exe", "/PID " + p.Id + " /T /F") { UseShellExecute = false, CreateNoWindow = true };
+                using (var k = Process.Start(psi)) k.WaitForExit(3000);
+            }
+            catch { }
+            try { if (!p.HasExited) p.Kill(); } catch { }
+        }
+
+        private void KillActiveYtDlp()
+        {
+            Process[] running;
+            lock (_activeYtDlp) running = _activeYtDlp.ToArray();
+            foreach (var p in running) KillTree(p);
+        }
+
+        private string ResolveAudioUrl(TrackItem track, int gen)
         {
             if (track == null) return "";
             if (!string.IsNullOrEmpty(track.StreamUrl) && (DateTime.UtcNow - track.ResolvedAt).TotalMinutes < 180)
             {
                 return track.StreamUrl;
             }
-            string outStr = RunYtDlp("-f \"bestaudio[ext=m4a]/bestaudio\" --no-warnings --no-playlist --print \"%(duration)s\" --print \"%(url)s\" \"https://www.youtube.com/watch?v=" + track.Id + "\"", 65000);
+            string outStr = RunYtDlp("-f \"bestaudio[ext=m4a]/bestaudio\" --no-warnings --no-playlist --print \"%(duration)s\" --print \"%(url)s\" \"https://www.youtube.com/watch?v=" + track.Id + "\"", 65000, () => gen != _loadGeneration);
             var lines = (outStr ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            double dur = 180;
             string foundUrl = "";
             foreach (var line in lines)
             {
@@ -1400,18 +1658,14 @@ namespace TopHitsIsland
                 }
                 else
                 {
-                    double d;
-                    if (double.TryParse(trimmed, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out d) && d > 5)
-                    {
-                        dur = d;
-                    }
+                    double d = ParseDuration(new[] { trimmed }, 0);
+                    if (d > 0) track.DurationSec = d;
                 }
             }
             if (!string.IsNullOrEmpty(foundUrl))
             {
-                track.StreamUrl = foundUrl;
-                track.DurationSec = dur;
                 track.ResolvedAt = DateTime.UtcNow;
+                track.StreamUrl = foundUrl;
                 SaveStreamCache();
                 return foundUrl;
             }
@@ -1436,6 +1690,7 @@ namespace TopHitsIsland
         {
             StopFfplay();
             _stopIntentional = false;
+            var track = _currentTrack;
             bool isRemote = source.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || source.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
             string ssArg = startSec > 1.0 ? ("-ss " + Math.Floor(startSec).ToString(System.Globalization.CultureInfo.InvariantCulture) + " ") : "";
             string netArgs = isRemote ? "-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5 " : "";
@@ -1456,19 +1711,15 @@ namespace TopHitsIsland
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_closing || _stopIntentional || gen != _loadGeneration) return;
-                    if (chunkPlayed < 3.0)
+                    bool nearEnd = _currentDurationSec > 20 && totalPlayed >= _currentDurationSec - 12.0;
+                    if (chunkPlayed < 3.0 && !nearEnd)
                     {
-                        lock (_trackLock)
-                        {
-                            if (_currentIndex >= 0 && _currentIndex < _tracks.Count)
-                                _tracks[_currentIndex].StreamUrl = "";
-                        }
-                        NextTrack(false);
+                        OnTrackFailed(track, gen);
                     }
-                    else if (isRemote && _currentDurationSec > 20 && totalPlayed < (_currentDurationSec - 12.0) && _resumeRetries < 3)
+                    else if (isRemote && _currentDurationSec > 20 && !nearEnd && _resumeRetries < 3)
                     {
                         _resumeRetries++;
-                        StartFfplay(source, totalPlayed, gen);
+                        TryStart(track, source, totalPlayed, gen);
                     }
                     else
                     {
@@ -1483,23 +1734,102 @@ namespace TopHitsIsland
                 _playOffsetSec = startSec;
                 _playStartedUtc = DateTime.UtcNow;
                 proc.Start();
+                ChildJob.Add(proc);
             }
+        }
+
+        private void SetPlayingState(bool playing)
+        {
+            _isPlaying = playing;
+            _playBtnText.Text = playing ? "\uE769" : "\uE768";
+            if (_trayPlayPause != null) _trayPlayPause.Text = playing ? "Duraklat" : "Devam Et";
+        }
+
+        private void TryStart(TrackItem track, string source, double startSec, int gen)
+        {
+            try
+            {
+                StartFfplay(source, startSec, gen);
+            }
+            catch (Exception ex)
+            {
+                if (ex is System.ComponentModel.Win32Exception) _missingTool = "ffplay";
+                OnTrackFailed(track, gen);
+                return;
+            }
+            if (_missingTool == "ffplay") _missingTool = null;
+            SetPlayingState(true);
+            MarkPlayed(track);
+        }
+
+        private void OnTrackFailed(TrackItem track, int gen)
+        {
+            if (gen != _loadGeneration || _closing) return;
+            _failStreak++;
+            SetPlayingState(false);
+            double stoppedAt = _playOffsetSec;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                bool online = IsOnline();
+                _offline = !online;
+                if (online && _missingTool == null)
+                {
+                    track.StreamUrl = "";
+                    track.RetryAfterUtc = DateTime.UtcNow.AddMinutes(10);
+                }
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (gen != _loadGeneration || _closing) return;
+                    if (!online)
+                    {
+                        // Nothing wrong with the song: wait for the internet and go on where it stopped
+                        ScheduleRetry("", () => ResumeAfterOutage(track, stoppedAt, gen));
+                        return;
+                    }
+                    bool otherReady;
+                    lock (_trackLock) otherReady = _tracks.Exists(t => t.Id != track.Id && CanStartNow(t));
+                    // One bad song: move on at once. Repeated failures: slow down instead of spinning.
+                    if (_failStreak < 3 && otherReady && _missingTool != "ffplay") NextTrack(false);
+                    else ScheduleRetry("Şarkı açılamadı", () => NextTrack(false));
+                }));
+            });
+        }
+
+        private void ResumeAfterOutage(TrackItem track, double startSec, int gen)
+        {
+            if (gen != _loadGeneration || _closing) return;
+            string src = GetReadySource(track);
+            if (string.IsNullOrEmpty(src))
+            {
+                PlayTrack(track, false);
+                return;
+            }
+            _resumeRetries = 0;
+            _subText.Text = track.Artist + "  ·  #" + track.Rank + " TR Top 100";
+            UpdateTrayLabel(track.Title + " — " + track.Artist);
+            TryStart(track, src, startSec, gen);
         }
 
         private void PlayIndex(int index, bool showIsland)
         {
             TrackItem track;
-            int total;
             lock (_trackLock)
             {
-                total = _tracks.Count;
+                int total = _tracks.Count;
                 if (total == 0) return;
                 index = ((index % total) + total) % total;
                 _currentIndex = index;
                 track = _tracks[index];
+                _currentTrack = track;
             }
+            PlayTrack(track, showIsland);
+        }
 
+        private void PlayTrack(TrackItem track, bool showIsland)
+        {
             int gen = Interlocked.Increment(ref _loadGeneration);
+            _resolvingCurrent = false;
+            if (_retryTimer != null) _retryTimer.Stop();
             StopFfplay();
             _isPlaying = false;
             _playOffsetSec = 0;
@@ -1514,105 +1844,36 @@ namespace TopHitsIsland
 
             if (showIsland) ExpandIsland(true);
 
-            // Instant playback if local audio cache or fresh stream URL exists (0ms wait!)
+            // The address is already known for prefetched songs, so they start without a lookup
             string instantSrc = GetReadySource(track);
             if (!string.IsNullOrEmpty(instantSrc))
             {
-                try
-                {
-                    StartFfplay(instantSrc, 0, gen);
-                    _isPlaying = true;
-                    _playBtnText.Text = "\uE769";
-                    if (_trayPlayPause != null) _trayPlayPause.Text = "Duraklat";
-                    return;
-                }
-                catch { }
+                TryStart(track, instantSrc, 0, gen);
+                return;
             }
 
             _subText.Text = track.Artist + "  ·  Yükleniyor…";
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string url = ResolveAudioUrl(track);
+                string url = "";
+                _resolvingCurrent = true;
+                try { url = ResolveAudioUrl(track, gen); } catch { }
+                if (gen == _loadGeneration) _resolvingCurrent = false;
                 if (gen != _loadGeneration || _closing) return;
-
-                if (string.IsNullOrEmpty(url))
-                {
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        if (gen == _loadGeneration) NextTrack(false);
-                    }));
-                    return;
-                }
 
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (gen != _loadGeneration || _closing) return;
-                    try
+                    if (string.IsNullOrEmpty(url))
                     {
-                        _currentDurationSec = track.DurationSec > 1 ? track.DurationSec : 180;
-                        StartFfplay(url, 0, gen);
-                        _isPlaying = true;
-                        _playBtnText.Text = "\uE769";
-                        _subText.Text = track.Artist + "  ·  #" + track.Rank + " TR Top 100";
-                        if (_trayPlayPause != null) _trayPlayPause.Text = "Duraklat";
+                        OnTrackFailed(track, gen);
+                        return;
                     }
-                    catch
-                    {
-                        NextTrack(false);
-                    }
+                    _currentDurationSec = track.DurationSec > 1 ? track.DurationSec : 180;
+                    _subText.Text = track.Artist + "  ·  #" + track.Rank + " TR Top 100";
+                    TryStart(track, url, 0, gen);
                 }));
             });
-        }
-
-        private void PrefetchAround(int currentIdx, int gen)
-        {
-            var batch = new List<TrackItem>();
-            lock (_trackLock)
-            {
-                int total = _tracks.Count;
-                if (total <= 1) return;
-                int lookahead = Math.Min(8, total - 1);
-                for (int offset = 1; offset <= lookahead; offset++)
-                {
-                    var t = _tracks[(currentIdx + offset) % total];
-                    if (string.IsNullOrEmpty(t.StreamUrl) || (DateTime.UtcNow - t.ResolvedAt).TotalMinutes >= 180)
-                    {
-                        batch.Add(t);
-                    }
-                }
-            }
-
-            if (batch.Count == 0 || _closing || gen != _loadGeneration) return;
-
-            try
-            {
-                var sbArgs = new StringBuilder("-f \"bestaudio[ext=m4a]/bestaudio\" --no-warnings --no-playlist --ignore-errors --print \"%(id)s\t%(duration)s\t%(url)s\"");
-                var map = new Dictionary<string, TrackItem>();
-                foreach (var t in batch)
-                {
-                    map[t.Id] = t;
-                    sbArgs.Append(" \"https://www.youtube.com/watch?v=").Append(t.Id).Append('"');
-                }
-                string outStr = RunYtDlp(sbArgs.ToString(), 150000);
-                bool anyUpdated = false;
-                foreach (var raw in (outStr ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    var p = raw.Split('\t');
-                    if (p.Length < 3 || !p[2].StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
-                    TrackItem t;
-                    if (!map.TryGetValue(p[0].Trim(), out t)) continue;
-                    double dur;
-                    if (!double.TryParse(p[1].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out dur) || dur < 5)
-                        dur = 180;
-                    t.DurationSec = dur;
-                    t.StreamUrl = p[2].Trim();
-                    t.ResolvedAt = DateTime.UtcNow;
-                    anyUpdated = true;
-                }
-                if (anyUpdated) SaveStreamCache();
-            }
-            catch { }
-            Native.TrimMemory();
         }
 
         private void LoadThumbnail(string videoId)
@@ -1622,99 +1883,121 @@ namespace TopHitsIsland
                 var bi = new BitmapImage();
                 bi.BeginInit();
                 bi.UriSource = new Uri("https://i.ytimg.com/vi/" + videoId + "/mqdefault.jpg");
-                bi.DecodePixelWidth = 96;
                 bi.CacheOption = BitmapCacheOption.OnLoad;
                 bi.EndInit();
-                _artImage.Source = bi;
+                _artImage.ImageSource = bi;
             }
             catch { }
         }
 
         private void TogglePlayPause()
         {
-            if (_currentIndex < 0)
+            var cur = _currentTrack;
+            if (cur == null)
             {
-                PlayIndex(0, true);
+                NextTrack(true);
                 return;
             }
             if (_isPlaying)
             {
                 _playOffsetSec += (DateTime.UtcNow - _playStartedUtc).TotalSeconds;
                 StopFfplay();
-                _isPlaying = false;
-                _playBtnText.Text = "\uE768"; // Play icon
-                if (_trayPlayPause != null) _trayPlayPause.Text = "Devam Et";
+                SetPlayingState(false);
             }
             else
             {
-                TrackItem cur = null;
-                lock (_trackLock)
-                {
-                    if (_currentIndex >= 0 && _currentIndex < _tracks.Count) cur = _tracks[_currentIndex];
-                }
                 string resumeSrc = GetReadySource(cur);
                 if (!string.IsNullOrEmpty(resumeSrc))
                 {
-                    StartFfplay(resumeSrc, _playOffsetSec, _loadGeneration);
-                    _isPlaying = true;
-                    _playBtnText.Text = "\uE769"; // Pause icon
-                    if (_trayPlayPause != null) _trayPlayPause.Text = "Duraklat";
+                    if (_retryTimer != null) _retryTimer.Stop();
+                    TryStart(cur, resumeSrc, _playOffsetSec, _loadGeneration);
                 }
                 else
                 {
-                    PlayIndex(_currentIndex, true);
+                    PlayTrack(cur, true);
                 }
             }
             ExpandIsland(true);
         }
 
+        private bool CanStartNow(TrackItem t)
+        {
+            return t.RetryAfterUtc <= DateTime.UtcNow && IsTrackReady(t);
+        }
+
+        // Call with _trackLock held. Searches forward from the current song, which is itself excluded.
+        private int FindNext(Predicate<TrackItem> match)
+        {
+            int count = _tracks.Count;
+            for (int step = 1; step <= count; step++)
+            {
+                int cand = (_currentIndex + step) % count;
+                if (cand != _currentIndex && match(_tracks[cand])) return cand;
+            }
+            return -1;
+        }
+
         private void NextTrack(bool showIsland)
         {
-            int targetIdx = -1;
+            int target;
             lock (_trackLock)
             {
                 int count = _tracks.Count;
                 if (count == 0) return;
-                // Prefer the next immediately-ready track so switching is ALWAYS 0ms instant (never stuck on loading)
-                for (int step = 1; step < count; step++)
+
+                // 1) Not played in this round and able to start instantly
+                Predicate<TrackItem> fresh = t => !_played.Contains(t.Id) && t.RetryAfterUtc <= DateTime.UtcNow;
+                target = FindNext(t => fresh(t) && CanStartNow(t));
+
+                // 2) New addresses cannot be looked up: repeat the known song heard longest ago
+                if (target < 0 && _missingTool != null)
                 {
-                    int cand = (_currentIndex + step) % count;
-                    if (IsTrackReady(_tracks[cand]))
+                    foreach (var id in _played)
                     {
-                        targetIdx = cand;
-                        break;
+                        target = FindNext(t => t.Id == id && CanStartNow(t));
+                        if (target >= 0)
+                        {
+                            _played.Remove(id);
+                            break;
+                        }
                     }
                 }
-                if (targetIdx < 0)
+
+                // 3) Not played yet but has to load first
+                if (target < 0) target = FindNext(fresh);
+
+                // 4) Whole chart played: start a new round, keeping the most recent half out of it for now
+                if (target < 0)
                 {
-                    targetIdx = (_currentIndex + 1) % count;
+                    _played.RemoveAll(id => !_tracks.Exists(t => t.Id == id));
+                    int drop = _played.Count - count / 2;
+                    if (drop > 0) _played.RemoveRange(0, drop);
+                    target = FindNext(t => fresh(t) && CanStartNow(t));
+                    if (target < 0) target = FindNext(fresh);
                 }
+                if (target < 0) target = (_currentIndex + 1) % count;
             }
-            PlayIndex(targetIdx, showIsland);
+            PlayIndex(target, showIsland);
         }
 
         private void PrevTrack(bool showIsland)
         {
-            int targetIdx = -1;
+            int target = -1;
             lock (_trackLock)
             {
                 int count = _tracks.Count;
                 if (count == 0) return;
-                for (int step = 1; step < count; step++)
+                var cur = _currentTrack;
+                int pos = cur == null ? -1 : _played.IndexOf(cur.Id);
+                if (pos < 0) pos = _played.Count;
+                for (int i = pos - 1; i >= 0 && target < 0; i--)
                 {
-                    int cand = (_currentIndex - step + count) % count;
-                    if (IsTrackReady(_tracks[cand]))
-                    {
-                        targetIdx = cand;
-                        break;
-                    }
+                    string id = _played[i];
+                    target = FindNext(t => t.Id == id);
                 }
-                if (targetIdx < 0)
-                {
-                    targetIdx = (_currentIndex - 1 + count) % count;
-                }
+                if (target < 0) target = (Math.Max(0, _currentIndex) - 1 + count) % count;
             }
-            PlayIndex(targetIdx, showIsland);
+            PlayIndex(target, showIsland);
         }
 
         private void SetupTray()
@@ -1727,7 +2010,7 @@ namespace TopHitsIsland
                 _trayShuffle.Checked = _shuffle;
                 if (_shuffle)
                 {
-                    lock (_trackLock) { ShuffleList(_tracks); }
+                    ReshuffleTracks();
                 }
             }) { Checked = _shuffle };
             _trayTouchpad = new WinForms.ToolStripMenuItem("Touchpad Kenar (Sağ: Ses · Üst: Parça)", null, (s, e) =>
@@ -1857,7 +2140,7 @@ namespace TopHitsIsland
             _closing = true;
             StopFfplay();
             try { if (_touchEdge != null) _touchEdge.Dispose(); } catch { }
-            try { if (_activeYtDlpProc != null && !_activeYtDlpProc.HasExited) _activeYtDlpProc.Kill(); } catch { }
+            KillActiveYtDlp();
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
             Dispatcher.BeginInvoke(new Action(() =>
             {

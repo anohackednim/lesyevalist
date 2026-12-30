@@ -12,7 +12,7 @@ Masaüstünde ekranın üst-ortasında görünür-görünmez ince bir çubuk ola
   - Sol ve alt kenarlar tamamen serbesttir; parmak ortaya kaydığında kontrol anında durur.
 - **Türkiye Top 100 Müzik Çalar:**
   - Resmi YouTube Music **Top 100 Songs Turkey** listesini karışık olarak çalar.
-  - Arka planda yerel ses önbelleği (`audio-cache`) tutar; şarkı açılışları ve geçişler beklemeden anında gerçekleşir.
+  - Tamamen online çalar, şarkıları bilgisayara indirmez. Sıradaki şarkıların çalma adresini önceden hazırladığı için geçişler hızlıdır.
 - **Sade Masaüstü Adacığı:**
   - Sadece masaüstünde (pencerelerin altında) ekranın üst-ortasında ince bir çubuk olarak durur, tarayıcı sekmeleriyle karışmaz.
   - Üzerine gelince veya parça değiştirince yumuşak animasyonla açılıp albüm kapağı, şarkı bilgisi ve kontrolleri gösterir; sonra tekrar ince çubuğa döner.
